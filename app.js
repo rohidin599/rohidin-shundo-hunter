@@ -17,3 +17,423 @@ function renderDex(){const q=$('#search').value.toLowerCase().trim(),type=$('#ty
 $('#calculate').onclick=()=>{const cp=+$('#cp').value,hp=+$('#hp').value,dust=+$('#dust').value,res=$('#iv-result');res.classList.remove('hidden');if(!cp||!hp||cp<10||hp<10){res.innerHTML='<p>Masukkan CP dan HP yang valid terlebih dahulu.</p>';return}const score=Math.min(100,Math.max(0,Math.round((Math.min(hp/200,1)*45+Math.min(cp/3000,1)*35+(dust<=1000?20:dust<=3000?15:10)))));const low=Math.max(0,score-18),high=Math.min(100,score+12);res.innerHTML=`<b>${low}% – ${high}%</b><p>Perkiraan kasar berdasarkan input. Ini bukan nilai IV terverifikasi Pokémon GO.</p>`};
 if('serviceWorker'in navigator)window.addEventListener('load',()=>navigator.serviceWorker.register('./sw.js').catch(()=>{}));
 if(!navigator.onLine)$('#connection').textContent='OFFLINE';window.addEventListener('online',()=>$('#connection').textContent='READY');window.addEventListener('offline',()=>$('#connection').textContent='OFFLINE');
+
+function renderDex() {
+  const grid = $('#dex-grid');
+  if (!grid) return;
+
+  const q = ($('#search')?.value || '').toLowerCase().trim();
+  const type = $('#type-filter')?.value || '';
+  const special = $('#special-filter')?.value || '';
+
+  const list = pokemon.filter(p =>
+    (!q || p.name.includes(q) || String(p.id).includes(q)) &&
+    (!type || p.types.includes(type)) &&
+    (!special || (special === 'legendary' ? p.legendary : p.mythical))
+  );
+
+  const shown = list.slice(0, visible);
+  grid.innerHTML = shown.length
+    ? shown.map(p => `<article class="pokemon">
+        <span class="number">#${String(p.id).padStart(4, '0')}</span>
+        <img loading="lazy" src="${p.image}" alt="${escapeHtml(p.name)}" onerror="this.style.visibility='hidden'">
+        <b>${escapeHtml(p.name)}</b>
+        <div class="types">${p.types.map(t => `<span class="type">${escapeHtml(t)}</span>`).join('')}</div>
+        <button class="mini-add" data-name="${escapeHtml(p.name)}">＋ TARGET</button>
+      </article>`).join('')
+    : '<div class="empty">Tidak ada Pokémon yang cocok.</div>';
+
+  const more = $('#load-more');
+  if (more) more.style.display = list.length > visible ? 'block' : 'none';
+
+  grid.querySelectorAll('.mini-add').forEach(b => {
+    b.onclick = () => {
+      addWish(b.dataset.name);
+      b.textContent = '✓ ADDED';
+      renderRadarList();
+    };
+  });
+}
+
+['search', 'type-filter', 'special-filter'].forEach(id => {
+  const el = $('#' + id);
+  if (el) el.addEventListener(id === 'search' ? 'input' : 'change', () => {
+    visible = 40;
+    renderDex();
+  });
+});
+
+$('#load-more')?.addEventListener('click', () => {
+  visible += 40;
+  renderDex();
+});
+
+$('#calculate')?.addEventListener('click', () => {
+  const cp = +($('#cp')?.value || 0);
+  const hp = +($('#hp')?.value || 0);
+  const dust = +($('#dust')?.value || 0);
+  const res = $('#iv-result');
+  if (!res) return;
+
+  res.classList.remove('hidden');
+
+  if (!cp || !hp || cp < 10 || hp < 10) {
+    res.innerHTML = '<p>Masukkan CP dan HP yang valid terlebih dahulu.</p>';
+    return;
+  }
+
+  const score = Math.min(100, Math.max(0, Math.round(
+    Math.min(hp / 200, 1) * 45 +
+    Math.min(cp / 3000, 1) * 35 +
+    (dust <= 1000 ? 20 : dust <= 3000 ? 15 : 10)
+  )));
+
+  const low = Math.max(0, score - 18);
+  const high = Math.min(100, score + 12);
+  res.innerHTML = `<b>${low}% – ${high}%</b><p>Perkiraan kasar berdasarkan input. Ini bukan nilai IV terverifikasi Pokémon GO.</p>`;
+});
+
+/* =========================
+   POKÉMON RADAR
+   Menyimpan lokasi temuan manual,
+   bukan mendeteksi spawn secara langsung.
+========================= */
+
+const SIGHTINGS_KEY = 'rsh-radar-sightings';
+let sightings = readSightings();
+let radarMap = null;
+let radarMarkers = [];
+let radarMode = 'all';
+let currentPosition = null;
+
+function readSightings() {
+  try {
+    const data = JSON.parse(localStorage.getItem(SIGHTINGS_KEY) || '[]');
+    return Array.isArray(data) ? data.filter(x =>
+      x && typeof x.name === 'string' &&
+      Number.isFinite(+x.lat) && Number.isFinite(+x.lng)
+    ) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveSightings() {
+  try {
+    localStorage.setItem(SIGHTINGS_KEY, JSON.stringify(sightings));
+  } catch {
+    alert('Penyimpanan penuh. Sebagian catatan lokasi mungkin tidak tersimpan.');
+  }
+}
+
+function radarElement(...selectors) {
+  for (const selector of selectors) {
+    const el = $(selector);
+    if (el) return el;
+  }
+  return null;
+}
+
+function setRadarStatus(message) {
+  const el = radarElement('#radar-status', '#radar-location-status', '#radar-coords');
+  if (el) el.textContent = message;
+}
+
+function fillRadarPokemonSelect() {
+  const select = radarElement(
+    '#radar-pokemon', '#radar-select',
+    '#sighting-pokemon', '#radar-name'
+  );
+  if (!select || !pokemon.length) return;
+
+  const previous = select.value;
+  select.innerHTML = pokemon.map(p =>
+    `<option value="${escapeHtml(p.name)}">${String(p.id).padStart(4, '0')} · ${escapeHtml(p.name)}</option>`
+  ).join('');
+
+  if (previous && pokemon.some(p => p.name === previous)) {
+    select.value = previous;
+  }
+}
+
+function getRadarName() {
+  const select = radarElement(
+    '#radar-pokemon', '#radar-select',
+    '#sighting-pokemon', '#radar-name'
+  );
+  const input = radarElement(
+    '#radar-custom-name', '#radar-input', '#sighting-name'
+  );
+  return (select?.value || input?.value || '').trim().toLowerCase();
+}
+
+function initRadarMap() {
+  const mapEl = radarElement('#radar-map', '#pokemon-map');
+  if (!mapEl || radarMap || !window.L) return;
+
+  radarMap = L.map(mapEl).setView([-6.2, 106.8], 11);
+
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    attribution: '&copy; OpenStreetMap contributors',
+    maxZoom: 19
+  }).addTo(radarMap);
+
+  renderRadarMarkers();
+}
+
+function locateUser() {
+  if (!navigator.geolocation) {
+    setRadarStatus('GPS tidak didukung perangkat ini.');
+    return;
+  }
+
+  setRadarStatus('Mencari lokasi GPS…');
+
+  navigator.geolocation.getCurrentPosition(
+    position => {
+      currentPosition = {
+        lat: position.coords.latitude,
+        lng: position.coords.longitude
+      };
+
+      initRadarMap();
+
+      if (radarMap) {
+        radarMap.setView([
+          currentPosition.lat,
+          currentPosition.lng
+        ], 16);
+
+        if (window.L) {
+          if (window.userLocationMarker) {
+            radarMap.removeLayer(window.userLocationMarker);
+          }
+
+          window.userLocationMarker = L.circleMarker(
+            [currentPosition.lat, currentPosition.lng],
+            {
+              radius: 9,
+              color: '#ffffff',
+              weight: 3,
+              fillColor: '#2d9cff',
+              fillOpacity: 1
+            }
+          ).addTo(radarMap).bindPopup('Lokasi perangkat kamu');
+        }
+      }
+
+      setRadarStatus(
+        `Lokasi ditemukan: ${currentPosition.lat.toFixed(5)}, ${currentPosition.lng.toFixed(5)}`
+      );
+    },
+    error => {
+      const messages = {
+        1: 'Izin lokasi ditolak. Aktifkan izin lokasi untuk situs ini.',
+        2: 'Lokasi tidak tersedia. Periksa GPS perangkat.',
+        3: 'Pencarian lokasi terlalu lama. Coba lagi.'
+      };
+
+      setRadarStatus(
+        messages[error.code] || 'Gagal mendapatkan lokasi GPS.'
+      );
+    },
+    {
+      enableHighAccuracy: true,
+      timeout: 15000,
+      maximumAge: 10000
+    }
+  );
+}
+
+function renderRadarMarkers() {
+  initRadarMap();
+  if (!radarMap || !window.L) return;
+
+  radarMarkers.forEach(marker => radarMap.removeLayer(marker));
+  radarMarkers = [];
+
+  const visibleSightings = sightings.filter(s =>
+    radarMode === 'all' ||
+    wishlist.includes(s.name.toLowerCase())
+  );
+
+  visibleSightings.forEach(s => {
+    const marker = L.marker([+s.lat, +s.lng]).addTo(radarMap);
+
+    marker.bindPopup(
+      `<b>${escapeHtml(s.name)}</b><br>` +
+      `${escapeHtml(s.note || 'Catatan temuan')}<br>` +
+      `<small>${escapeHtml(s.date || '')}</small>`
+    );
+
+    radarMarkers.push(marker);
+  });
+
+  renderRadarList();
+}
+
+function renderRadarList() {
+  const list = radarElement(
+    '#radar-list', '#sighting-list', '#radar-entries'
+  );
+
+  const count = radarElement('#radar-count', '#sighting-count');
+
+  const visibleSightings = sightings.filter(s =>
+    radarMode === 'all' ||
+    wishlist.includes(s.name.toLowerCase())
+  );
+
+  if (count) count.textContent = visibleSightings.length;
+  if (!list) return;
+
+  if (!visibleSightings.length) {
+    list.innerHTML =
+      '<div class="empty">Belum ada catatan lokasi. Gunakan GPS lalu simpan temuan Pokémon.</div>';
+    return;
+  }
+
+  list.innerHTML = visibleSightings.slice().reverse().map(s => {
+    const originalIndex = sightings.indexOf(s);
+
+    return `<div class="radar-entry">
+      <div>
+        <b>${escapeHtml(s.name)}</b>
+        <small>${escapeHtml(s.date || '')}</small>
+        <p>${escapeHtml(s.note || 'Lokasi temuan tersimpan')}</p>
+      </div>
+      <button class="remove" data-remove-sighting="${originalIndex}">HAPUS</button>
+    </div>`;
+  }).join('');
+
+  list.querySelectorAll('[data-remove-sighting]').forEach(button => {
+    button.onclick = () => {
+      sightings.splice(Number(button.dataset.removeSighting), 1);
+      saveSightings();
+      renderRadarMarkers();
+    };
+  });
+}
+
+function saveSighting() {
+  const name = getRadarName();
+
+  if (!name) {
+    setRadarStatus('Pilih Pokémon terlebih dahulu.');
+    return;
+  }
+
+  if (!currentPosition) {
+    setRadarStatus(
+      'Ambil lokasi GPS terlebih dahulu sebelum menyimpan temuan.'
+    );
+    return;
+  }
+
+  const noteInput = radarElement(
+    '#radar-note', '#sighting-note', '#radar-description'
+  );
+
+  const note = noteInput?.value?.trim() || '';
+
+  sightings.push({
+    name,
+    lat: currentPosition.lat,
+    lng: currentPosition.lng,
+    note,
+    date: new Date().toLocaleString('id-ID')
+  });
+
+  saveSightings();
+
+  if (noteInput) noteInput.value = '';
+
+  setRadarStatus(`Temuan ${name} berhasil disimpan.`);
+  renderRadarMarkers();
+}
+
+function setRadarMode(mode) {
+  radarMode = mode === 'targets' ? 'targets' : 'all';
+
+  $$('[data-radar-mode]').forEach(button => {
+    button.classList.toggle(
+      'active',
+      button.dataset.radarMode === radarMode
+    );
+  });
+
+  const allButton = radarElement(
+    '#radar-all', '#show-all-pokemon'
+  );
+
+  const targetButton = radarElement(
+    '#radar-targets', '#show-shundo-targets'
+  );
+
+  allButton?.classList.toggle('active', radarMode === 'all');
+  targetButton?.classList.toggle('active', radarMode === 'targets');
+
+  renderRadarMarkers();
+}
+
+function wireRadar() {
+  initRadarMap();
+  fillRadarPokemonSelect();
+
+  radarElement(
+    '#radar-locate', '#get-location', '#btn-locate'
+  )?.addEventListener('click', locateUser);
+
+  radarElement(
+    '#radar-save', '#save-sighting', '#add-sighting'
+  )?.addEventListener('click', saveSighting);
+
+  $$('[data-radar-mode]').forEach(button => {
+    button.addEventListener('click', () => {
+      setRadarMode(button.dataset.radarMode);
+    });
+  });
+
+  radarElement(
+    '#radar-all', '#show-all-pokemon'
+  )?.addEventListener('click', () => setRadarMode('all'));
+
+  radarElement(
+    '#radar-targets', '#show-shundo-targets'
+  )?.addEventListener('click', () => setRadarMode('targets'));
+
+  const form = radarElement('#radar-form', '#sighting-form');
+
+  form?.addEventListener('submit', event => {
+    event.preventDefault();
+    saveSighting();
+  });
+
+  renderRadarMarkers();
+}
+
+wireRadar();
+
+/* SERVICE WORKER */
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  });
+}
+
+/* STATUS KONEKSI */
+if (!navigator.onLine && $('#connection')) {
+  $('#connection').textContent = 'OFFLINE';
+}
+
+window.addEventListener('online', () => {
+  if ($('#connection')) {
+    $('#connection').textContent = 'READY';
+  }
+});
+
+window.addEventListener('offline', () => {
+  if ($('#connection')) {
+    $('#connection').textContent = 'OFFLINE';
+  }
+});
